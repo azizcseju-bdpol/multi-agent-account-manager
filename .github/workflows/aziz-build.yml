@@ -2,7 +2,7 @@ name: Aziz community build
 
 on:
   push:
-    branches: ["aziz-hardening"]
+    branches: ["main", "aziz-hardening"]
   workflow_dispatch:
 
 permissions:
