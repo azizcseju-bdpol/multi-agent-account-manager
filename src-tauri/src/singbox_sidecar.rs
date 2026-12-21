@@ -1441,7 +1441,7 @@ async fn fetch_via_system_curl(url: &str, user_agent: &str) -> Result<Vec<Subscr
     let mut cmd = std::process::Command::new("curl");
     cmd
       .args([
-        "-sSLk",
+        "-sSL",
         "--compressed",
         "--max-time",
         "25",
@@ -1537,16 +1537,6 @@ pub async fn fetch_subscription_nodes(source: &str) -> Result<Vec<SubscriptionNo
         "clash.meta/1.19.15",
         "Shadowrocket/2650 CFNetwork/3826.500.131 Darwin/24.5.0",
       ];
-      for ua in fallback_uas {
-        if let Ok(Ok(nodes)) = tokio::time::timeout(
-          Duration::from_secs(5),
-          race_subscription_fetch(trimmed, true, ua),
-        )
-        .await
-        {
-          return Ok(nodes);
-        }
-      }
       #[cfg(desktop)]
       {
         for ua in fallback_uas {
