@@ -42,6 +42,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -98,6 +99,8 @@ class AccountWebActivity : AppCompatActivity() {
     private var popupWebView: WebView? = null
     private var mainInputEnabled: Boolean = false
     private var popupInputEnabled: Boolean = false
+    private var isConnectorOAuthPopup: Boolean = false
+    private var isConnectorOAuthMain: Boolean = false
     private var closingFromManager: Boolean = false
     private var capturedIdentityHint: String? = null
     private var pendingFilePathCallback: ValueCallback<Array<Uri>>? = null
@@ -1210,7 +1213,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         AccountSessionLanguage.init(this)
-        enableEdgeToEdge()
+        runCatching { enableEdgeToEdge() }
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
         buildNativeHierarchy()
@@ -1253,7 +1256,8 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(Bundle())
+        super.onSaveInstanceState(outState)
+        outState.remove("android:viewHierarchyState")
     }
 
     override fun onResume() {
@@ -1606,6 +1610,9 @@ class AccountWebActivity : AppCompatActivity() {
     private fun supportsMultiProfile(): Boolean =
         WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 
+    private fun supportsPageParking(): Boolean =
+        supportsMultiProfile() && Build.VERSION.SDK_INT < 35
+
     private fun buildVaultUrls(spec: AndroidAccountSessionSpec): List<String> {
         val urls = ArrayList<String>(1 + spec.allowedHosts.size)
         urls.add(spec.entryUrl)
@@ -1628,12 +1635,14 @@ class AccountWebActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun bindSessionSpec(spec: AndroidAccountSessionSpec) {
         val hasMultiProfile = supportsMultiProfile()
-        releaseSessionViews(keepPage = hasMultiProfile)
+        val canPark = supportsPageParking()
+        releaseSessionViews(keepPage = canPark)
         if (!spec.proxyUrl.isNullOrBlank()) RecentAccountPages.discardAll()
 
         currentSpec = spec
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
+        isConnectorOAuthMain = false
         backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts")
         refreshBtn.text = AccountSessionLanguage.text("刷新", "Refresh")
         closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close")
@@ -1642,16 +1651,25 @@ class AccountWebActivity : AppCompatActivity() {
         headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
         loadingView.visibility = View.VISIBLE
 
-        val cached = if (hasMultiProfile) RecentAccountPages.take(this, spec) else null
+        val cached = if (canPark) RecentAccountPages.take(this, spec) else null
         var wv: WebView? = cached
         try {
-            val created = wv ?: WebView(MutableContextWrapper(applicationContext))
+            val created = wv ?: if (canPark) {
+                WebView(MutableContextWrapper(applicationContext))
+            } else {
+                WebView(this)
+            }
             wv = created
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+            }
             if (hasMultiProfile) {
                 if (cached == null) WebViewCompat.setProfile(created, spec.uuid)
                 val actualProfile = WebViewCompat.getProfile(created).name
                 if (actualProfile != spec.uuid) {
-                    created.destroy()
+                    runCatching { created.destroy() }
                     AccountSessionCoordinator.emitSessionFailed(
                         spec.switchSeq,
                         spec.viewInstanceId,
@@ -1666,7 +1684,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             }
 
-            (created.context as MutableContextWrapper).baseContext = this
+            (created.context as? MutableContextWrapper)?.baseContext = this
             created.visibility = View.INVISIBLE
             created.isFocusable = false
             created.isFocusableInTouchMode = false
@@ -1687,7 +1705,7 @@ class AccountWebActivity : AppCompatActivity() {
                     mainLoadFailed = false
                     committedAuthority = null
                     spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                        view.evaluateJavascript(tzScript, null)
+                        runCatching { view.evaluateJavascript(tzScript, null) }
                     }
                 }
 
@@ -1752,10 +1770,10 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
-                    view.evaluateJavascript(BLOB_DOWNLOAD_INIT_SCRIPT, null)
+                    runCatching { view.evaluateJavascript(BLOB_DOWNLOAD_INIT_SCRIPT, null) }
                     snapshotLegacyVaultIfNeeded(spec, url)
                     spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
-                        view.evaluateJavascript(bridgeJs, null)
+                        runCatching { view.evaluateJavascript(bridgeJs, null) }
                     }
                     val runnable = identityProbeRunnable
                     if (runnable != null && mainInputEnabled &&
@@ -1769,6 +1787,9 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                     if (view === mainWebView && currentSpec === spec) {
+                        runCatching { mainWebContainer.removeView(view) }
+                        runCatching { view.destroy() }
+                        mainWebView = null
                         AccountSessionCoordinator.emitSessionFailed(
                             spec.switchSeq,
                             spec.viewInstanceId,
@@ -1777,7 +1798,7 @@ class AccountWebActivity : AppCompatActivity() {
                                 "Account page was reclaimed by the system. Please reopen.",
                             ),
                         )
-                        closeAndFinishFromManager()
+                        closeAndFinishFromManager(keepPage = false)
                     }
                     return true
                 }
@@ -2061,8 +2082,9 @@ class AccountWebActivity : AppCompatActivity() {
                     LegacyCookieVault.activeUuid(applicationContext) == spec.uuid
                 }
                 val uri = Uri.parse(url)
+                val connectorAllowed = spec.providerId == "muse" && isConnectorOAuthPopup
                 if (!boundOk ||
-                    !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+                    (!AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts) && !connectorAllowed)
                 ) {
                     destroyPopupWebView()
                     return
@@ -2171,16 +2193,19 @@ class AccountWebActivity : AppCompatActivity() {
                     return
                 }
                 val popup = popupWebView
-                popup?.evaluateJavascript(probeScript) { raw ->
-                    if (identityProbeRunnable !== this || popup !== popupWebView ||
-                        !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
-                    parseProbeOutput(raw)?.let { parsed ->
-                        if (parsed.typed.isNotEmpty()) {
-                            capturedIdentityHint = parsed.typed
+                runCatching {
+                    popup?.evaluateJavascript(probeScript) { raw ->
+                        if (identityProbeRunnable !== this || popup !== popupWebView ||
+                            !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
+                        parseProbeOutput(raw)?.let { parsed ->
+                            if (parsed.typed.isNotEmpty()) {
+                                capturedIdentityHint = parsed.typed
+                            }
                         }
                     }
                 }
-                mainWebView?.evaluateJavascript(probeScript) { raw ->
+                runCatching {
+                    mainWebView?.evaluateJavascript(probeScript) { raw ->
                     if (identityProbeRunnable !== this ||
                         !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
                     val parsed = parseProbeOutput(raw)
@@ -2219,6 +2244,7 @@ class AccountWebActivity : AppCompatActivity() {
                             probeAwaitingConfirm = false
                         }
                     }
+                }
                 }
                 uiHandler.postDelayed(this, 4500L)
             }
@@ -2291,10 +2317,33 @@ class AccountWebActivity : AppCompatActivity() {
         runCatching { cb?.onCustomViewHidden() }
     }
 
+    private fun isMuseConnectorOAuthUrl(uri: Uri?): Boolean {
+        if (uri == null || !uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host == "accounts.google.com" || host.endsWith(".accounts.google.com")) return false
+        val keys = runCatching { uri.queryParameterNames }.getOrNull().orEmpty()
+        if ((keys.contains("client_id") && keys.any { it in setOf("redirect_uri", "response_type", "scope", "state") }) ||
+            (keys.contains("response_type") && keys.contains("redirect_uri"))
+        ) {
+            return true
+        }
+        val path = uri.path?.lowercase() ?: ""
+        val oauthPaths = listOf("/oauth", "/authorize", "/consent", "/connect/", "/connectors/", "/mcp/oauth", "/sso", "/login/oauth", "/dialog/oauth")
+        if (oauthPaths.any { path.contains(it) }) return true
+        val brokerHosts = listOf(
+            "pipedream.com", "composio.dev", "nango.dev", "merge.dev", "paragon.com", "smithery.ai",
+            "login.microsoftonline.com", "login.live.com", "auth.atlassian.com", "api.notion.com",
+            "accounts.spotify.com", "okta.com", "auth0.com", "duosecurity.com",
+            "open.feishu.cn", "open.larksuite.com", "login.dingtalk.com",
+        )
+        return brokerHosts.any { host == it || host.endsWith(".$it") }
+    }
+
     private fun destroyPopupWebView() {
         val popup = popupWebView
         popupWebView = null
         popupInputEnabled = false
+        isConnectorOAuthPopup = false
         popupOverlayRoot.visibility = View.GONE
         popupDomainLabel.text = ""
         popupWebContainer.removeAllViews()
@@ -2307,7 +2356,7 @@ class AccountWebActivity : AppCompatActivity() {
         val spec = currentSpec
         val view = mainWebView
         snapshotLegacyVaultIfNeeded(spec, view?.url)
-        val retain = keepPage && supportsMultiProfile() && spec?.proxyUrl.isNullOrBlank() && mainInputEnabled &&
+        val retain = keepPage && supportsPageParking() && spec?.proxyUrl.isNullOrBlank() && mainInputEnabled &&
             popupWebView == null && committedAuthority != null &&
             view?.url?.let(Uri::parse)?.encodedAuthority == committedAuthority
         activeSessionGeneration.incrementAndGet()
@@ -2328,6 +2377,7 @@ class AccountWebActivity : AppCompatActivity() {
         view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
         view.removeJavascriptInterface("__diehaoDesktop")
         if (retain && spec != null) {
+            runCatching { view.stopLoading() }
             view.visibility = View.INVISIBLE
             view.clearFocus()
             view.setOnTouchListener(null)
@@ -2335,7 +2385,11 @@ class AccountWebActivity : AppCompatActivity() {
             view.webChromeClient = null
             RecentAccountPages.park(view, spec)
         } else {
-            view.destroy()
+            runCatching { view.stopLoading() }
+            runCatching { view.onPause() }
+            runCatching { view.webChromeClient = null }
+            runCatching { view.webViewClient = WebViewClient() }
+            runCatching { view.destroy() }
         }
     }
 
@@ -2542,6 +2596,17 @@ class AccountWebActivity : AppCompatActivity() {
             return true
         }
         val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+        if (allowed && !isPopup) {
+            isConnectorOAuthMain = false
+        }
+        if (!allowed && spec.providerId == "muse" && uri.scheme.equals("https", ignoreCase = true)) {
+            if ((isPopup && isConnectorOAuthPopup) || (!isPopup && isConnectorOAuthMain) || isMuseConnectorOAuthUrl(uri)) {
+                if (isPopup) isConnectorOAuthPopup = true else isConnectorOAuthMain = true
+                return false
+            }
+        }
+        val isHttpExternal = !allowed && (uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true))
+        val userInitiatedExternal = isHttpExternal && (request.hasGesture() || isPopup)
         val downloadHint = shouldInterceptUrlAsDownload(uri, checkExtension = request.isRedirect || !allowed || isPopup)
         val sourceUrl = if (isPopup && popupOverlayRoot.visibility != View.VISIBLE) mainWebView?.url else view.url
         val probeAttachment = !allowed && !downloadHint && uri.scheme.equals("https", ignoreCase = true) &&
@@ -2557,13 +2622,32 @@ class AccountWebActivity : AppCompatActivity() {
                 mimeType = null,
                 isPopup = isPopup,
                 probeAttachment = probeAttachment,
+                openExternalOnNonAttachment = probeAttachment && userInitiatedExternal,
             )
+            return true
+        }
+        if (userInitiatedExternal) {
+            if (isPopup) {
+                destroyPopupWebView()
+            }
+            openExternalBrowserFromPage(raw)
             return true
         }
         if (!allowed && isPopup) {
             destroyPopupWebView()
         }
         return !allowed
+    }
+
+    private fun openExternalBrowserFromPage(rawUrl: String) {
+        if (isFinishing || isDestroyed) return
+        ExternalBrowserLauncher.open(this, rawUrl).onFailure { t ->
+            Toast.makeText(
+                this,
+                t.message ?: AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser"),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
     }
 
     private fun handleDownloadRequest(
@@ -2575,6 +2659,7 @@ class AccountWebActivity : AppCompatActivity() {
         mimeType: String?,
         isPopup: Boolean,
         probeAttachment: Boolean = false,
+        openExternalOnNonAttachment: Boolean = false,
     ) {
         if (url.isNullOrBlank()) return
         if (currentSpec !== spec || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
@@ -2618,6 +2703,7 @@ class AccountWebActivity : AppCompatActivity() {
                     refererUrl = refererUrl,
                     profileCookieManager = profileCookies,
                     probeAttachment = probeAttachment,
+                    openExternalOnNonAttachment = openExternalOnNonAttachment,
                 )
             }
             else -> {
@@ -2660,6 +2746,7 @@ class AccountWebActivity : AppCompatActivity() {
         refererUrl: String?,
         profileCookieManager: android.webkit.CookieManager?,
         probeAttachment: Boolean,
+        openExternalOnNonAttachment: Boolean = false,
     ) {
         if (!probeAttachment) {
             showDownloadStatus(
@@ -2691,8 +2778,8 @@ class AccountWebActivity : AppCompatActivity() {
                         currentUrl.openConnection()
                     }
                     val connection = (rawConn as HttpURLConnection).apply {
-                        connectTimeout = if (probeAttachment) 8_000 else 20_000
-                        readTimeout = 60_000
+                        connectTimeout = if (probeAttachment) 3_000 else 20_000
+                        readTimeout = if (probeAttachment) 3_000 else 60_000
                         requestMethod = "GET"
                         instanceFollowRedirects = false
                         if (userAgent.isNotEmpty()) setRequestProperty("User-Agent", userAgent)
@@ -2736,6 +2823,9 @@ class AccountWebActivity : AppCompatActivity() {
                     !contentDisp?.substringBefore(';')?.trim().equals("attachment", ignoreCase = true) &&
                     !serverMime?.substringBefore(';')?.trim().equals("application/octet-stream", ignoreCase = true)
                 ) {
+                    if (openExternalOnNonAttachment) {
+                        uiHandler.post { openExternalBrowserFromPage(rawUrl) }
+                    }
                     return@execute
                 }
                 val rawName = parseContentDispositionFilename(contentDisp)
@@ -2745,6 +2835,7 @@ class AccountWebActivity : AppCompatActivity() {
                 val finalMime = resolveMimeType(finalName, serverMime)
                 confirmedDownload = true
                 if (probeAttachment) {
+                    runCatching { response.readTimeout = 60_000 }
                     uiHandler.post {
                         if (activeSessionGeneration.get() == sessionGen) {
                             showDownloadStatus(
@@ -2763,6 +2854,8 @@ class AccountWebActivity : AppCompatActivity() {
             } catch (t: Throwable) {
                 if (confirmedDownload) {
                     onDownloadFailed(sessionGen, t.message ?: AccountSessionLanguage.text("网络下载失败", "Network download failed"))
+                } else if (probeAttachment && openExternalOnNonAttachment) {
+                    uiHandler.post { openExternalBrowserFromPage(rawUrl) }
                 }
             } finally {
                 conn?.disconnect()

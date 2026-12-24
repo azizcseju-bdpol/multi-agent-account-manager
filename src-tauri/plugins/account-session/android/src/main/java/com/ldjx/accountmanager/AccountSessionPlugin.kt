@@ -7,13 +7,27 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
+import android.os.Message
 import android.os.PersistableBundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.webkit.ClientCertRequest
+import android.webkit.HttpAuthHandler
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -23,8 +37,12 @@ import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -206,6 +224,67 @@ class DownloadApkArgs {
     var userAgent: String = ""
 }
 
+internal object ExternalBrowserLauncher {
+    private val INTERNAL_HOSTS = setOf(
+        "tauri.localhost",
+        "hotdist.localhost",
+        "musespace.localhost",
+        "ipc.localhost",
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+    )
+
+    fun isExternalHttpUrl(rawUrl: String): Boolean {
+        val uri = runCatching { Uri.parse(rawUrl.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
+        val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
+        return host !in INTERNAL_HOSTS
+    }
+
+    fun open(context: Context, rawUrl: String): Result<Unit> {
+        val cleaned = rawUrl.trim()
+        val uri = runCatching { Uri.parse(cleaned) }.getOrNull()
+            ?: return Result.failure(IllegalArgumentException(AccountSessionLanguage.text("无效的外部链接", "Invalid external URL")))
+        val scheme = uri.scheme?.lowercase() ?: ""
+        if (scheme != "http" && scheme != "https") {
+            return Result.failure(IllegalArgumentException(AccountSessionLanguage.text("仅允许打开 http/https 外部链接", "Only http/https external URLs are allowed")))
+        }
+        if (!uri.userInfo.isNullOrEmpty()) {
+            return Result.failure(IllegalArgumentException(AccountSessionLanguage.text("链接不能包含认证信息", "URL must not contain user info")))
+        }
+        val needNewTask = context !is Activity
+        val attempts = listOf(
+            Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                if (needNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent(Intent.ACTION_VIEW, uri).apply {
+                if (needNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent.createChooser(Intent(Intent.ACTION_VIEW, uri), null).apply {
+                if (needNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+        )
+        var lastError: Throwable? = null
+        for (intent in attempts) {
+            try {
+                context.startActivity(intent)
+                return Result.success(Unit)
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        return Result.failure(
+            lastError ?: IllegalStateException(
+                AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser")
+            )
+        )
+    }
+}
+
 @TauriPlugin
 class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     init {
@@ -224,7 +303,159 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var backCallbackInstalled: Boolean = false
 
+    @Volatile
+    private var lastImeVisible: Boolean? = null
+
     private val localNetPermSeq = AtomicInteger(0)
+
+    private class CrashSafeWebViewClient(
+        private val delegate: WebViewClient,
+        private val hostActivity: Activity,
+    ) : WebViewClient() {
+        override fun shouldInterceptRequest(
+            view: WebView,
+            request: WebResourceRequest,
+        ): WebResourceResponse? = delegate.shouldInterceptRequest(view, request)
+
+        @Suppress("DEPRECATION")
+        override fun shouldInterceptRequest(
+            view: WebView,
+            url: String,
+        ): WebResourceResponse? = delegate.shouldInterceptRequest(view, url)
+
+        override fun shouldOverrideUrlLoading(
+            view: WebView,
+            request: WebResourceRequest,
+        ): Boolean {
+            val url = request.url?.toString().orEmpty()
+            if (request.isForMainFrame && ExternalBrowserLauncher.isExternalHttpUrl(url)) {
+                ExternalBrowserLauncher.open(hostActivity, url).onFailure { t ->
+                    Toast.makeText(
+                        hostActivity,
+                        t.message ?: AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                return true
+            }
+            return delegate.shouldOverrideUrlLoading(view, request)
+        }
+
+        @Suppress("DEPRECATION")
+        override fun shouldOverrideUrlLoading(
+            view: WebView,
+            url: String,
+        ): Boolean {
+            if (ExternalBrowserLauncher.isExternalHttpUrl(url)) {
+                ExternalBrowserLauncher.open(hostActivity, url).onFailure { t ->
+                    Toast.makeText(
+                        hostActivity,
+                        t.message ?: AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+                return true
+            }
+            return delegate.shouldOverrideUrlLoading(view, url)
+        }
+
+        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            delegate.onPageStarted(view, url, favicon)
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            delegate.onPageFinished(view, url)
+        }
+
+        override fun onPageCommitVisible(view: WebView, url: String?) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                delegate.onPageCommitVisible(view, url)
+            }
+        }
+
+        override fun onLoadResource(view: WebView, url: String?) {
+            delegate.onLoadResource(view, url)
+        }
+
+        override fun onReceivedError(
+            view: WebView,
+            request: WebResourceRequest,
+            error: WebResourceError,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                delegate.onReceivedError(view, request, error)
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onReceivedError(
+            view: WebView,
+            errorCode: Int,
+            description: String?,
+            failingUrl: String?,
+        ) {
+            delegate.onReceivedError(view, errorCode, description, failingUrl)
+        }
+
+        override fun onReceivedHttpError(
+            view: WebView,
+            request: WebResourceRequest,
+            errorResponse: WebResourceResponse,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                delegate.onReceivedHttpError(view, request, errorResponse)
+            }
+        }
+
+        override fun onReceivedSslError(
+            view: WebView,
+            handler: SslErrorHandler,
+            error: SslError,
+        ) {
+            delegate.onReceivedSslError(view, handler, error)
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+            delegate.doUpdateVisitedHistory(view, url, isReload)
+        }
+
+        override fun onFormResubmission(view: WebView, dontResend: Message, resend: Message) {
+            delegate.onFormResubmission(view, dontResend, resend)
+        }
+
+        override fun onReceivedHttpAuthRequest(
+            view: WebView,
+            handler: HttpAuthHandler,
+            host: String,
+            realm: String,
+        ) {
+            delegate.onReceivedHttpAuthRequest(view, handler, host, realm)
+        }
+
+        override fun onReceivedClientCertRequest(view: WebView, request: ClientCertRequest) {
+            delegate.onReceivedClientCertRequest(view, request)
+        }
+
+        override fun onScaleChanged(view: WebView, oldScale: Float, newScale: Float) {
+            delegate.onScaleChanged(view, oldScale, newScale)
+        }
+
+        override fun onUnhandledKeyEvent(view: WebView, event: KeyEvent) {
+            delegate.onUnhandledKeyEvent(view, event)
+        }
+
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            runCatching { RecentAccountPages.discardAll() }
+            if (!hostActivity.isFinishing && !hostActivity.isDestroyed) {
+                hostActivity.runOnUiThread {
+                    if (!hostActivity.isFinishing && !hostActivity.isDestroyed) {
+                        runCatching { hostActivity.recreate() }
+                    }
+                }
+            }
+            return true
+        }
+    }
 
     override fun load(webView: WebView) {
         if (backCallbackInstalled) return
@@ -232,6 +463,59 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         backCallbackInstalled = true
         activity.runOnUiThread {
             if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+            }
+            runCatching {
+                val existing = WebViewCompat.getWebViewClient(webView)
+                if (existing !is CrashSafeWebViewClient) {
+                    webView.webViewClient = CrashSafeWebViewClient(existing, activity)
+                }
+            }
+            runCatching {
+                activity.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                val contentView = activity.window?.decorView?.findViewById<View>(android.R.id.content)
+                if (contentView != null) {
+                    ViewCompat.setOnApplyWindowInsetsListener(contentView) { v, insets ->
+                        val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                        val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime()) && ime.bottom > 0
+                        val padBottom = if (imeVisible) ime.bottom else 0
+                        if (v.paddingBottom != padBottom) {
+                            v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, padBottom)
+                        }
+                        if (lastImeVisible != imeVisible) {
+                            lastImeVisible = imeVisible
+                            val jsFlag = if (imeVisible) "true" else "false"
+                            webView.post {
+                                webView.evaluateJavascript(
+                                    "window.__maamSetNativeKbOpen&&window.__maamSetNativeKbOpen($jsFlag);",
+                                    null,
+                                )
+                            }
+                        }
+                        if (imeVisible) {
+                            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+                            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                            WindowInsetsCompat.Builder(insets)
+                                .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+                                .setInsets(
+                                    WindowInsetsCompat.Type.navigationBars(),
+                                    Insets.of(nav.left, nav.top, nav.right, 0),
+                                )
+                                .setInsets(
+                                    WindowInsetsCompat.Type.systemBars(),
+                                    Insets.of(sys.left, sys.top, sys.right, 0),
+                                )
+                                .build()
+                        } else {
+                            insets
+                        }
+                    }
+                    ViewCompat.requestApplyInsets(contentView)
+                }
+            }
             runCatching {
                 compActivity.onBackPressedDispatcher.addCallback(
                     compActivity,
@@ -713,22 +997,11 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun openExternalUrl(invoke: Invoke) {
         val args = invoke.parseArgs(OpenExternalUrlArgs::class.java)
         activity.runOnUiThread {
-            try {
-                val uri = Uri.parse(args.url)
-                val scheme = uri.scheme?.lowercase() ?: ""
-                if (scheme != "http" && scheme != "https") {
-                    invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https 外部链接", "Only http/https external URLs are allowed"))
-                    return@runOnUiThread
+            ExternalBrowserLauncher.open(activity, args.url)
+                .onSuccess { invoke.resolve(JSObject()) }
+                .onFailure { t ->
+                    invoke.reject(t.message ?: AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser"))
                 }
-                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                    addCategory(Intent.CATEGORY_BROWSABLE)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                activity.startActivity(intent)
-                invoke.resolve(JSObject())
-            } catch (t: Throwable) {
-                invoke.reject(t.message ?: AccountSessionLanguage.text("无法调用系统浏览器打开链接", "Failed to open URL in system browser"))
-            }
         }
     }
 
@@ -834,7 +1107,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 conn = (parsed.openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
                     connectTimeout = 15_000
-                    readTimeout = 60_000
+                    readTimeout = 180_000
                     requestMethod = method
                     useCaches = false
                     args.headers?.forEach { (k, v) ->
@@ -858,7 +1131,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             totalRead += n
-                            if (totalRead > 24 * 1024 * 1024) {
+                            if (totalRead > 128 * 1024 * 1024) {
                                 throw IllegalStateException(AccountSessionLanguage.text("响应内容过大", "Response body too large"))
                             }
                             out.write(buf, 0, n)
